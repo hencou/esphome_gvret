@@ -23,25 +23,27 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
- 
-#define protected public
 
 #include "canbus_gvret.h"
 #include "esphome/components/socket/socket.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
+#include "esphome/core/version.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <cinttypes>
 #include <cstdint>
+#include <cstring>
 #include <sys/types.h>
-#include "lwip/sockets.h"
-#include "lwip/inet.h"
 
 namespace esphome {
 namespace canbus_gvret {
 
 static const char *const TAG = "canbus_gvret";
-constexpr uint16_t CFG_BUILD_NUM = 618;
+static constexpr uint16_t CFG_BUILD_NUM = 618;
+static constexpr uint16_t GVRET_UDP_PORT = 17222;
 
-/// Is the given return value (from write syscalls) a wouldblock error?
 static bool is_would_block(ssize_t ret) {
   if (ret == -1) {
     return errno == EWOULDBLOCK || errno == EAGAIN;
@@ -50,715 +52,571 @@ static bool is_would_block(ssize_t ret) {
 }
 
 // static GVRET broadcast frame
-static const uint8_t GVRET_BROADCAST_DATA[4] = {
-  0x1C, 0xEF, 0xAC, 0xED
-};
+static const uint8_t GVRET_BROADCAST_DATA[4] = {0x1C, 0xEF, 0xAC, 0xED};
+
+uint32_t CanbusGVRET::current_timestamp_us_() const { return micros() - this->time_correction_; }
 
 void CanbusGVRET::setup() {
+  if (this->busses_.empty()) {
+    ESP_LOGE(TAG, "No CAN buses configured");
+    this->mark_failed();
+    return;
+  }
+
 #ifdef USE_TIME
-  if (this->rtc_) {
+  if (this->rtc_ != nullptr) {
     this->rtc_->add_on_time_sync_callback([this] {
       // micros() - newTimeCorrection = last_loop_time_ - oldTimeCorrection
       this->time_correction_ += micros() - this->last_loop_time_;
       this->last_loop_time_ = micros();
     });
   }
-#endif // USE_TIME
+#endif  // USE_TIME
 
-  //Set UDP broadcaster
-  ESP_LOGI(TAG, "Initializing UDP broadcast socket");
-  udp_sock_ = lwip_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-  if (udp_sock_ < 0) {
-    ESP_LOGE(TAG, "Failed to create UDP socket");
-    return;
+  if (this->udp_discovery_) {
+    ESP_LOGD(TAG, "Initializing UDP broadcast socket");
+    this->udp_sock_ = lwip_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (this->udp_sock_ < 0) {
+      ESP_LOGW(TAG, "Failed to create UDP broadcast socket (errno %d); TCP still active", errno);
+    } else {
+      int udp_enable = 1;
+      lwip_setsockopt(this->udp_sock_, SOL_SOCKET, SO_BROADCAST, &udp_enable, sizeof(udp_enable));
+      std::memset(&this->broadcast_addr_, 0, sizeof(this->broadcast_addr_));
+      this->broadcast_addr_.sin_family = AF_INET;
+      this->broadcast_addr_.sin_port = htons(GVRET_UDP_PORT);
+      this->broadcast_addr_.sin_addr.s_addr = inet_addr("255.255.255.255");
+    }
   }
 
-  int udp_enable = 1;
-  lwip_setsockopt(udp_sock_, SOL_SOCKET, SO_BROADCAST, &udp_enable, sizeof(udp_enable));
-
-  broadcast_addr_.sin_family = AF_INET;
-  broadcast_addr_.sin_port = htons(17222);
-  broadcast_addr_.sin_addr.s_addr = inet_addr("255.255.255.255");
-
-  last_broadcast_ = 0;
-
-  int index = 0;
-  for (auto &bus : this->busses_) {
-        bus->add_frame_callback([this, index](const canbus::CanFrame &msg) {
-      CAN_FRAME frame;
-      frame.can_id = msg.can_id;
-      frame.use_extended_id = msg.use_extended_id;
-      frame.remote_transmission_request = msg.remote_transmission_request;
-      frame.can_data_length_code =
-          std::min<uint8_t>(msg.payload_length(), canbus::CAN_MAX_DATA_LENGTH);
-      std::copy_n(msg.data, frame.can_data_length_code, frame.data);
-      this->displayFrame(frame, index);
+  for (size_t index = 0; index < this->busses_.size(); index++) {
+    int bus_index = static_cast<int>(index);
+#if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 12, 0)
+    this->busses_[index].bus->add_frame_callback([this, bus_index](const canbus::CanFrame &msg) {
+      if (this->active_connection_ == nullptr) {
+        return;
+      }
+      this->displayFrame(msg, bus_index);
     });
-    index++;
+#else
+    this->busses_[index].bus->add_callback(
+        [this, bus_index](uint32_t can_id, bool extended_id, bool rtr, const std::vector<uint8_t> &data) {
+          if (this->active_connection_ == nullptr) {
+            return;
+          }
+          CAN_FRAME frame{};
+          frame.can_id = can_id;
+          frame.use_extended_id = extended_id;
+          frame.remote_transmission_request = rtr;
+          frame.can_data_length_code = std::min<uint8_t>(data.size(), canbus::CAN_MAX_DATA_LENGTH);
+          if (frame.can_data_length_code > 0) {
+            std::copy_n(data.begin(), frame.can_data_length_code, frame.data);
+          }
+          this->displayFrame(frame, bus_index);
+        });
+#endif
   }
 
-  ESP_LOGD(TAG, "Creating a socket");
-  this->socket_ =
-      socket::socket_ip(SOCK_STREAM, 0); // monitored for incoming connections
+  this->socket_ = socket::socket_ip(SOCK_STREAM, 0);
   if (this->socket_ == nullptr) {
-    ESP_LOGW(TAG, "Could not create socket");
+    ESP_LOGE(TAG, "Could not create TCP listening socket");
     this->mark_failed();
     return;
   }
-  ESP_LOGD(TAG, "Enabling a socket");
+
   int enable = 1;
-  int err =
-      this->socket_->setsockopt(SOL_SOCKET, SO_REUSEADDR, &enable, sizeof(int));
+  int err = this->socket_->setsockopt(SOL_SOCKET, SO_REUSEADDR, &enable, sizeof(enable));
   if (err != 0) {
-    ESP_LOGW(TAG, "Socket unable to set reuseaddr: errno %d", err);
-    // we can still continue
+    ESP_LOGW(TAG, "Socket unable to set SO_REUSEADDR: errno %d", errno);
   }
-  ESP_LOGD(TAG, "Set non-blocking");
-  err = this->socket_->setblocking(false);
-  if (err != 0) {
-    ESP_LOGW(TAG, "Socket unable to set nonblocking mode: errno %d", err);
+
+  if (this->socket_->setblocking(false) != 0) {
+    ESP_LOGE(TAG, "Socket unable to set nonblocking mode: errno %d", errno);
     this->mark_failed();
     return;
   }
 
-  struct sockaddr_storage server;
-  ESP_LOGD(TAG, "Set socket address");
-  socklen_t sl = socket::set_sockaddr_any((struct sockaddr *)&server,
-                                          sizeof(server), this->port_);
+  struct sockaddr_storage server {};
+  socklen_t sl = socket::set_sockaddr_any(reinterpret_cast<struct sockaddr *>(&server), sizeof(server), this->port_);
   if (sl == 0) {
-    ESP_LOGW(TAG, "Socket unable to set sockaddr: errno %d", errno);
+    ESP_LOGE(TAG, "Socket unable to set sockaddr: errno %d", errno);
     this->mark_failed();
     return;
   }
 
-  ESP_LOGD(TAG, "Binding socket");
-  err = this->socket_->bind((struct sockaddr *)&server, sl);
-  if (err != 0) {
-    ESP_LOGW(TAG, "Socket unable to bind: errno %d", errno);
+  if (this->socket_->bind(reinterpret_cast<struct sockaddr *>(&server), sl) != 0) {
+    ESP_LOGE(TAG, "Socket unable to bind port %u: errno %d", this->port_, errno);
     this->mark_failed();
     return;
   }
 
-  ESP_LOGD(TAG, "Listening socket");
-  err = this->socket_->listen(4);
-  if (err != 0) {
-    ESP_LOGW(TAG, "Socket unable to listen: errno %d", errno);
+  if (this->socket_->listen(2) != 0) {
+    ESP_LOGE(TAG, "Socket unable to listen on port %u: errno %d", this->port_, errno);
     this->mark_failed();
     return;
+  }
+
+  this->transmitBuffer.reserve(512);
+}
+
+void CanbusGVRET::dump_config() {
+  ESP_LOGCONFIG(TAG, "Canbus GVRET:");
+  ESP_LOGCONFIG(TAG, "  TCP Port: %u", this->port_);
+  ESP_LOGCONFIG(TAG, "  UDP Auto-Discovery: %s", YESNO(this->udp_discovery_));
+  for (size_t i = 0; i < this->busses_.size(); i++) {
+    const auto &entry = this->busses_[i];
+    ESP_LOGCONFIG(TAG, "  Bus %zu: %" PRIu32 " bps", i, entry.speed_bps);
   }
 }
 
 void CanbusGVRET::send_udp_broadcast_() {
-  if (udp_sock_ < 0) {
+  if (!this->udp_discovery_ || this->udp_sock_ < 0 || this->active_connection_ != nullptr) {
     return;
   }
 
-  const int sent = lwip_sendto(
-    udp_sock_,
-    GVRET_BROADCAST_DATA,
-    sizeof(GVRET_BROADCAST_DATA),
-    0,
-    reinterpret_cast<sockaddr *>(&broadcast_addr_),
-    sizeof(broadcast_addr_)
-  );
+  const uint32_t now = millis();
+  if (now - this->last_broadcast_ < 1000) {
+    return;
+  }
+  this->last_broadcast_ = now;
 
+  const int sent = lwip_sendto(this->udp_sock_, GVRET_BROADCAST_DATA, sizeof(GVRET_BROADCAST_DATA), 0,
+                               reinterpret_cast<const sockaddr *>(&this->broadcast_addr_),
+                               sizeof(this->broadcast_addr_));
   if (sent < 0) {
-    ESP_LOGW(TAG, "UDP broadcast send failed");
-  } else {
-    ESP_LOGD(TAG, "UDP broadcast sent (%d bytes)", sent);
+    ESP_LOGV(TAG, "UDP broadcast send failed (errno %d)", errno);
   }
 }
 
-void CanbusGVRET::loop() {
-  this->last_loop_time_ = micros();
-  
-  const uint32_t now = millis();
-  if (now - last_broadcast_ >= 1000) {
-    last_broadcast_ = now;
-    send_udp_broadcast_();
+void CanbusGVRET::close_client_() {
+  if (this->active_connection_ != nullptr) {
+    this->active_connection_->close();
+    this->active_connection_.reset();
   }
- 
+  this->clearBufferedBytes();
+  this->setUseBinarySerialComm(false);
+  this->state = IDLE;
+  this->step = 0;
+}
+
+void CanbusGVRET::flush_tx_() {
+  if (this->active_connection_ == nullptr || this->transmitBuffer.empty()) {
+    return;
+  }
+
+  ssize_t written = this->active_connection_->write(this->transmitBuffer.data(), this->transmitBuffer.size());
+  if (written > 0) {
+    if (static_cast<size_t>(written) >= this->transmitBuffer.size()) {
+      this->transmitBuffer.clear();
+    } else {
+      this->transmitBuffer.erase(this->transmitBuffer.begin(), this->transmitBuffer.begin() + written);
+    }
+    return;
+  }
+
+  if (is_would_block(written)) {
+    return;
+  }
+
+  ESP_LOGI(TAG, "SavvyCAN client disconnected (write errno %d)", errno);
+  this->close_client_();
+}
+
+void CanbusGVRET::loop() {
+  if (this->socket_ == nullptr) {
+    return;
+  }
+
+  this->last_loop_time_ = micros();
+  this->send_udp_broadcast_();
+
   for (;;) {
-    struct sockaddr_storage source_addr;
+    struct sockaddr_storage source_addr {};
     socklen_t addr_len = sizeof(source_addr);
-    auto sock = socket_->accept((struct sockaddr *)&source_addr, &addr_len);
-    if (!sock)
+    auto sock = this->socket_->accept(reinterpret_cast<struct sockaddr *>(&source_addr), &addr_len);
+    if (sock == nullptr) {
       break;
+    }
 
-    ESP_LOGD(TAG, "Setting non-blocking");
-    sock->setblocking(false);
-    ESP_LOGD(TAG, "Accepted");
-
-    if (this->active_connection_) {
-      ESP_LOGW(TAG, "Already connected. Closing new connection");
+    if (this->active_connection_ != nullptr) {
+      ESP_LOGW(TAG, "Already connected; closing new SavvyCAN connection");
       sock->close();
       continue;
     }
 
+    sock->setblocking(false);
+    int nodelay = 1;
+    sock->setsockopt(IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
     this->active_connection_ = std::move(sock);
+    this->clearBufferedBytes();
+    this->setUseBinarySerialComm(false);
+    this->state = IDLE;
+    this->step = 0;
+    ESP_LOGI(TAG, "SavvyCAN client connected");
   }
 
-  if (!this->active_connection_) {
-    ESP_LOGVV(TAG, "No active connection. Return.");
-   clearBufferedBytes();
+  if (this->active_connection_ == nullptr) {
+    this->clearBufferedBytes();
     return;
   }
 
-  {
-    size_t offset = 0;
-    while (offset < transmitBuffer.size()) {
-      ESP_LOGVV(TAG, "Transmitting %zu bytes to socket", transmitBuffer.size() - offset);
-      ssize_t sent = this->active_connection_->write(transmitBuffer.data() + offset,
-                                                     transmitBuffer.size() - offset);
-      if (is_would_block(sent)) {
-        break;
-      } else if (sent == -1) {
-        ESP_LOGW(TAG, "Socket write failed with errno %d", errno);
-        this->state = IDLE; // TODO: make sure it's the one we like
-        break;
-      }
-      offset += sent;
-    }
-    if (offset > 0) {
-      transmitBuffer.erase(transmitBuffer.begin(), transmitBuffer.begin() + offset);
-    }
-  }
-
-  if (!this->active_connection_->ready())
+  this->flush_tx_();
+  if (this->active_connection_ == nullptr) {
     return;
-
-  ESP_LOGVV(TAG, "Start reading from socket");
-  for (; this->active_connection_->ready();) {
-    ESP_LOGVV(TAG, "Trying to read byte from socket");
-    uint8_t incomingByte;
-    // Reading one byte at a time is fastest in practice for ESP32 when
-    // there is no data on the wire (which is the common case).
-    // This results in faster failure detection compared to
-    // attempting to read multiple bytes at once.
-    ssize_t received = this->active_connection_->read(&incomingByte, 1);
-    if (received == -1) {
-      if (errno == ENOTCONN) {
-        ESP_LOGI(TAG, "Connection closed");
-        this->active_connection_ = nullptr;
-        return;
-      } else if (errno == EWOULDBLOCK || errno == EAGAIN) {
-        ESP_LOGVV(TAG, "EWOULDBLOCK or EAGAIN");
-        return;
-      }
-      ESP_LOGE(TAG, "Socket read failed with errno %d", errno);
-      return;
-    } else if (received == 0) {
-      state = IDLE;
-      ESP_LOGI(TAG, "Connection closed");
-      return;
-    }
-    processIncomingByte(incomingByte);
   }
 
-  ESP_LOGVV(TAG, "End reading from socket");
+  uint8_t rx_buf[128];
+  while (this->active_connection_ != nullptr) {
+    ssize_t received = this->active_connection_->read(rx_buf, sizeof(rx_buf));
+    if (received > 0) {
+      for (ssize_t i = 0; i < received; i++) {
+        this->processIncomingByte(rx_buf[i]);
+      }
+      continue;
+    }
+    if (received < 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) {
+      break;
+    }
+    ESP_LOGI(TAG, "SavvyCAN client disconnected");
+    this->close_client_();
+    return;
+  }
+
+  this->flush_tx_();
 }
-
-void CanbusGVRET::dump_config() {}
 
 void CanbusGVRET::processIncomingByte(uint8_t in_byte) {
-  ESP_LOGVV(TAG, "Processing incoming byte 0x%02X in state %d", in_byte, state);
-  uint32_t busSpeed = 0;
-  uint32_t now = micros() - this->time_correction_;
+  ESP_LOGVV(TAG, "Processing incoming byte 0x%02X in state %d", in_byte, this->state);
 
-  switch (state) {
-  default:
-    ESP_LOGV(TAG, "Unknown state %d", state);
-    break;
-  case IDLE:
-    ESP_LOGVV(TAG, "In state IDLE");
-    if (in_byte == 0xF1) {
-      ESP_LOGVV(TAG, "Next byte is command");
-      state = GET_COMMAND;
-    } else if (in_byte == 0xE7) {
-      ESP_LOGV(TAG, "Use binary serial comm");
-      setUseBinarySerialComm(true);
-#ifdef USE_LAWICE_MODE
-      lawicelMode = false;
-#endif
-      // setPromiscuousMode(); //going into binary comm will set promisc. mode
-      // too.
-    } else {
-      // TODO: figure out what should be here
-      // console.rcvCharacter((uint8_t)in_byte);
-    }
-    break;
-  case GET_COMMAND:
-    ESP_LOGVV(TAG, "In state GET_COMMAND");
-    switch (in_byte) {
+  switch (this->state) {
     default:
-      ESP_LOGV(TAG, "Unknown command 0x%02X", in_byte);
+      ESP_LOGV(TAG, "Unknown state %d", this->state);
+      this->state = IDLE;
+      this->step = 0;
       break;
-    case PROTO_BUILD_CAN_FRAME:
-      ESP_LOGV(TAG, "Command is PROTO_BUILD_CAN_FRAME");
-      state = BUILD_CAN_FRAME;
-      buff[0] = 0xF1;
-      step = 0;
+
+    case IDLE:
+      if (in_byte == 0xF1) {
+        this->state = GET_COMMAND;
+      } else if (in_byte == 0xE7) {
+        ESP_LOGV(TAG, "Use binary serial comm");
+        this->setUseBinarySerialComm(true);
+      }
       break;
-    case PROTO_TIME_SYNC:
-      ESP_LOGV(TAG, "Command is PROTO_TIME_SYNC");
-      state = TIME_SYNC;
-      step = 0;
-      // drop correction
-      now += this->time_correction_;
-      this->time_correction_ = 0;
-      this->last_loop_time_ = now;
-      // send new time
-      transmitBuffer.push_back(0xF1);
-      transmitBuffer.push_back(1); // time sync
-      transmitBuffer.push_back32(now);
+
+    case GET_COMMAND:
+      switch (in_byte) {
+        default:
+          ESP_LOGV(TAG, "Unknown GVRET command 0x%02X", in_byte);
+          this->state = IDLE;
+          break;
+
+        case PROTO_BUILD_CAN_FRAME:
+          this->state = BUILD_CAN_FRAME;
+          this->buff[0] = 0xF1;
+          this->step = 0;
+          break;
+
+        case PROTO_TIME_SYNC: {
+          uint32_t now = micros();
+          this->time_correction_ = 0;
+          this->last_loop_time_ = now;
+          if (this->transmitBuffer.size() + 6 <= MAX_TX_BUFFER_SIZE) {
+            this->transmitBuffer.push_back(0xF1);
+            this->transmitBuffer.push_back(PROTO_TIME_SYNC);
+            this->transmitBuffer.push_back32(now);
+          }
+          this->state = IDLE;
+          break;
+        }
+
+        case PROTO_DIG_INPUTS:
+          if (this->transmitBuffer.size() + 4 <= MAX_TX_BUFFER_SIZE) {
+            this->transmitBuffer.push_back(0xF1);
+            this->transmitBuffer.push_back(PROTO_DIG_INPUTS);
+            this->transmitBuffer.push_back(0x00);
+            this->transmitBuffer.push_back(0xF3);  // XOR of {0xF1, 0x02, 0x00}
+          }
+          this->state = IDLE;
+          break;
+
+        case PROTO_ANA_INPUTS:
+          if (this->transmitBuffer.size() + 17 <= MAX_TX_BUFFER_SIZE) {
+            this->transmitBuffer.push_back(0xF1);
+            this->transmitBuffer.push_back(PROTO_ANA_INPUTS);
+            for (int i = 0; i < 7; i++) {
+              this->transmitBuffer.push_back16(0);
+            }
+            this->transmitBuffer.push_back(0xF2);  // XOR of {0xF1, 0x03, 14x 0x00}
+          }
+          this->state = IDLE;
+          break;
+
+        case PROTO_SET_DIG_OUT:
+          this->state = SET_DIG_OUTPUTS;
+          this->buff[0] = 0xF1;
+          this->step = 0;
+          break;
+
+        case PROTO_SETUP_CANBUS:
+          this->state = SETUP_CANBUS;
+          this->buff[0] = 0xF1;
+          this->step = 0;
+          break;
+
+        case PROTO_GET_CANBUS_PARAMS:
+          if (this->transmitBuffer.size() + 12 <= MAX_TX_BUFFER_SIZE) {
+            this->transmitBuffer.push_back(0xF1);
+            this->transmitBuffer.push_back(PROTO_GET_CANBUS_PARAMS);
+            for (size_t i = 0; i < 2; i++) {
+              if (i < this->busses_.size()) {
+                this->transmitBuffer.push_back(0x01);  // bit 0: enabled
+                this->transmitBuffer.push_back32(this->busses_[i].speed_bps);
+              } else {
+                this->transmitBuffer.push_back(0x00);
+                this->transmitBuffer.push_back32(0);
+              }
+            }
+          }
+          this->state = IDLE;
+          break;
+
+        case PROTO_GET_DEV_INFO:
+          if (this->transmitBuffer.size() + 7 <= MAX_TX_BUFFER_SIZE) {
+            this->transmitBuffer.push_back(0xF1);
+            this->transmitBuffer.push_back(PROTO_GET_DEV_INFO);
+            this->transmitBuffer.push_back16(CFG_BUILD_NUM);
+            this->transmitBuffer.push_back(0x20);
+            this->transmitBuffer.push_back(0x00);
+            this->transmitBuffer.push_back(0x00);
+            this->transmitBuffer.push_back(0x00);
+          }
+          this->state = IDLE;
+          break;
+
+        case PROTO_SET_SW_MODE:
+          this->buff[0] = 0xF1;
+          this->state = SET_SINGLEWIRE_MODE;
+          this->step = 0;
+          break;
+
+        case PROTO_KEEPALIVE:
+          if (this->transmitBuffer.size() + 4 <= MAX_TX_BUFFER_SIZE) {
+            this->transmitBuffer.push_back(0xF1);
+            this->transmitBuffer.push_back(PROTO_KEEPALIVE);
+            this->transmitBuffer.push_back(0xDE);
+            this->transmitBuffer.push_back(0xAD);
+          }
+          this->state = IDLE;
+          break;
+
+        case PROTO_SET_SYSTYPE:
+          this->buff[0] = 0xF1;
+          this->state = SET_SYSTYPE;
+          this->step = 0;
+          break;
+
+        case PROTO_ECHO_CAN_FRAME:
+          this->state = ECHO_CAN_FRAME;
+          this->buff[0] = 0xF1;
+          this->step = 0;
+          break;
+
+        case PROTO_GET_NUMBUSES:
+          if (this->transmitBuffer.size() + 3 <= MAX_TX_BUFFER_SIZE) {
+            this->transmitBuffer.push_back(0xF1);
+            this->transmitBuffer.push_back(PROTO_GET_NUMBUSES);
+            this->transmitBuffer.push_back(static_cast<uint8_t>(std::min<size_t>(this->busses_.size(), 255)));
+          }
+          this->state = IDLE;
+          break;
+
+        case PROTO_GET_EXT_BUSES:
+          if (this->transmitBuffer.size() + 17 <= MAX_TX_BUFFER_SIZE) {
+            this->transmitBuffer.push_back(0xF1);
+            this->transmitBuffer.push_back(PROTO_GET_EXT_BUSES);
+            for (int u = 0; u < 15; u++) {
+              this->transmitBuffer.push_back(0x00);
+            }
+          }
+          this->state = IDLE;
+          break;
+
+        case PROTO_SET_EXT_BUSES:
+          this->state = SETUP_EXT_BUSES;
+          this->buff[0] = 0xF1;
+          this->step = 0;
+          break;
+      }
       break;
-    case PROTO_DIG_INPUTS:
-      ESP_LOGV(TAG, "Command is PROTO_DIG_INPUTS");
-      // immediately return the data for digital inputs
-      transmitBuffer.push_back(0xF1);
-      transmitBuffer.push_back(2); // digital inputs
-      transmitBuffer.push_back(
-          0
-          // getDigital(0) + (getDigital(1) << 1) + (getDigital(2) << 2)
-          // + (getDigital(3) << 3) + (getDigital(4) << 4) +
-          // (getDigital(5) << 5);
-      );
-      transmitBuffer.push_back(checksumCalc(buff, 2));
-      state = IDLE;
-      break;
-    case PROTO_ANA_INPUTS:
-      ESP_LOGV(TAG, "Command is PROTO_ANA_INPUTS");
-      // immediately return data on analog inputs
-      transmitBuffer.push_back(0xF1);
-      transmitBuffer.push_back(3);
-      transmitBuffer.push_back16(0); // getAnalog(0);  // Analogue input 1
-      transmitBuffer.push_back16(0); // getAnalog(1);  // Analogue input 2
-      transmitBuffer.push_back16(0); // getAnalog(2);  // Analogue input 3
-      transmitBuffer.push_back16(0); // getAnalog(3);  // Analogue input 4
-      transmitBuffer.push_back16(0); // getAnalog(4);  // Analogue input 5
-      transmitBuffer.push_back16(0); // getAnalog(5);  // Analogue input 6
-      transmitBuffer.push_back16(0); // getAnalog(6);  // Vehicle Volts
-      transmitBuffer.push_back(checksumCalc(buff, 9));
-      state = IDLE;
-      break;
-    case PROTO_SET_DIG_OUT:
-      ESP_LOGV(TAG, "Command is SET_DIG_OUTPUTS");
-      state = SET_DIG_OUTPUTS;
-      buff[0] = 0xF1;
-      break;
-    case PROTO_SETUP_CANBUS:
-      ESP_LOGV(TAG, "Command is PROTO_SETUP_CANBUS");
-      state = SETUP_CANBUS;
-      step = 0;
-      buff[0] = 0xF1;
-      break;
-    case PROTO_GET_CANBUS_PARAMS:
-      ESP_LOGV(TAG, "Command is PROTO_GET_CANBUS_PARAMS");
-      // immediately return data on canbus params
-      transmitBuffer.push_back(0xF1);
-      transmitBuffer.push_back(6);
-      if (!this->busses_.empty()) {
-        transmitBuffer.push_back(
-#ifdef USE_ESP32_CAN
-            (uint8_t(this->busses_[0]->get_enabled()) ? 1 : 0) +
-            (uint8_t(busses_[0]->get_tx_mode() == esp32_can::TXMode::LISTEN_ONLY
-                         ? 1
-                         : 0)
-             << 4)
+
+    case BUILD_CAN_FRAME:
+      if (1 + this->step < static_cast<int>(sizeof(this->buff))) {
+        this->buff[1 + this->step] = in_byte;
+      }
+      switch (this->step) {
+        case 0:
+          this->build_out_frame.can_id = in_byte;
+          break;
+        case 1:
+          this->build_out_frame.can_id |= static_cast<uint32_t>(in_byte) << 8;
+          break;
+        case 2:
+          this->build_out_frame.can_id |= static_cast<uint32_t>(in_byte) << 16;
+          break;
+        case 3:
+          this->build_out_frame.can_id |= static_cast<uint32_t>(in_byte) << 24;
+          if (this->build_out_frame.can_id & 0x80000000UL) {
+            this->build_out_frame.can_id &= 0x7FFFFFFFUL;
+            this->build_out_frame.use_extended_id = true;
+          } else {
+            this->build_out_frame.use_extended_id = false;
+          }
+          break;
+        case 4:
+          this->out_bus = in_byte & 0x03;
+          break;
+        case 5:
+          this->build_out_frame.can_data_length_code =
+              std::min<uint8_t>(in_byte & 0x0F, canbus::CAN_MAX_DATA_LENGTH);
+          break;
+        default:
+          if (this->step < this->build_out_frame.can_data_length_code + 6) {
+            this->build_out_frame.data[this->step - 6] = in_byte;
+          } else {
+            this->state = IDLE;
+            this->step = 0;
+            this->build_out_frame.remote_transmission_request = false;
+            if (this->out_bus < 0 || static_cast<size_t>(this->out_bus) >= this->busses_.size()) {
+              ESP_LOGW(TAG, "Ignoring TX frame for unconfigured CAN bus %d", this->out_bus);
+            } else {
+              ESP_LOGD(TAG, "Sending CAN frame on bus %d (id=0x%" PRIX32 ", dlc=%u)", this->out_bus,
+                       this->build_out_frame.can_id, this->build_out_frame.can_data_length_code);
+#if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 12, 0)
+              this->busses_[this->out_bus].bus->send_data(this->build_out_frame);
 #else
-            1 // enabled
+              std::vector<uint8_t> payload(
+                  this->build_out_frame.data,
+                  this->build_out_frame.data + this->build_out_frame.can_data_length_code);
+              this->busses_[this->out_bus].bus->send_data(
+                  this->build_out_frame.can_id, this->build_out_frame.use_extended_id, false, payload);
 #endif
-        );
-        //transmitBuffer.push_back32(busses_[0]->get_bits_per_second());
-      } else {
-        transmitBuffer.push_back(0);
-        transmitBuffer.push_back32(0);
+            }
+            return;
+          }
+          break;
       }
+      this->step++;
+      break;
 
-      if (this->busses_.size() > 1) {
-        transmitBuffer.push_back(
-#ifdef USE_ESP32_CAN
-            uint8_t(this->busses_[1]->get_enabled() ? 1 : 0) +
-            (uint8_t(busses_[1]->get_tx_mode() == esp32_can::TXMode::LISTEN_ONLY
-                         ? 1
-                         : 0)
-             << 4)
-#else
-            1
-#endif
-        );
-        //transmitBuffer.push_back32(busses_[1]->get_bits_per_second());
-      } else {
-        transmitBuffer.push_back(0);
-        transmitBuffer.push_back32(0);
+    case SET_DIG_OUTPUTS:
+      this->buff[1] = in_byte;
+      for (uint8_t c = 0; c < 8; c++) {
+        this->setOutput(c, (in_byte & (1 << c)) != 0);
       }
-      state = IDLE;
+      this->state = IDLE;
+      this->step = 0;
       break;
-    case PROTO_GET_DEV_INFO:
-      ESP_LOGV(TAG, "Command is PROTO_GET_DEV_INFO");
-      // immediately return device information
-      transmitBuffer.push_back(0xF1);
-      transmitBuffer.push_back(7);
-      transmitBuffer.push_back16(CFG_BUILD_NUM);
-      transmitBuffer.push_back(0x20);
-      transmitBuffer.push_back(0);
-      transmitBuffer.push_back(0);
-      transmitBuffer.push_back(
-          0); // was single wire mode. Should be rethought for this board.
-      state = IDLE;
-      break;
-    case PROTO_SET_SW_MODE:
-      ESP_LOGV(TAG, "Command is PROTO_SET_SW_MODE");
-      buff[0] = 0xF1;
-      state = SET_SINGLEWIRE_MODE;
-      step = 0;
-      break;
-    case PROTO_KEEPALIVE:
-      ESP_LOGVV(TAG, "Command is PROTO_KEEPALIVE");
-      transmitBuffer.push_back(0xF1);
-      transmitBuffer.push_back(0x09);
-      transmitBuffer.push_back(0xDE);
-      transmitBuffer.push_back(0xAD);
-      state = IDLE;
-      break;
-    case PROTO_SET_SYSTYPE:
-      ESP_LOGV(TAG, "Command is PROTO_SET_SYSTYPE");
-      buff[0] = 0xF1;
-      state = SET_SYSTYPE;
-      step = 0;
-      break;
-    case PROTO_ECHO_CAN_FRAME:
-      ESP_LOGV(TAG, "Command is PROTO_ECHO_CAN_FRAME");
-      state = ECHO_CAN_FRAME;
-      buff[0] = 0xF1;
-      step = 0;
-      break;
-    case PROTO_GET_NUMBUSES:
-      ESP_LOGV(TAG, "Command is PROTO_GET_NUMBUSES");
-      transmitBuffer.push_back(0xF1);
-      transmitBuffer.push_back(12);
-      transmitBuffer.push_back(this->busses_.size());
-      state = IDLE;
-      break;
-    case PROTO_GET_EXT_BUSES:
-      ESP_LOGV(TAG, "Command is PROTO_GET_EXT_BUSES");
-      transmitBuffer.push_back(0xF1);
-      transmitBuffer.push_back(13);
-      for (int u = 2; u < 17; u++)
-        transmitBuffer.push_back(0);
-      step = 0;
-      state = IDLE;
-      break;
-    case PROTO_SET_EXT_BUSES:
-      ESP_LOGV(TAG, "Command is PROTO_SET_EXT_BUSES");
-      state = SETUP_EXT_BUSES;
-      step = 0;
-      buff[0] = 0xF1;
-      break;
-    }
-    break;
-  case BUILD_CAN_FRAME:
-    ESP_LOGVV(TAG, "In state BUILD_CAN_FRAME");
-    buff[1 + step] = in_byte;
-    switch (step) {
-    case 0:
-      build_out_frame.can_id = in_byte;
-      break;
-    case 1:
-      build_out_frame.can_id |= in_byte << 8;
-      break;
-    case 2:
-      build_out_frame.can_id |= in_byte << 16;
-      break;
-    case 3:
-      build_out_frame.can_id |= in_byte << 24;
-      if (build_out_frame.can_id & 1 << 31) {
-        build_out_frame.can_id &= 0x7FFFFFFF;
-        build_out_frame.use_extended_id = true;
-      } else
-        build_out_frame.use_extended_id = false;
-      break;
-    case 4:
-      out_bus = in_byte & 3;
-      break;
-    case 5:
-      build_out_frame.can_data_length_code = in_byte & 0xF;
-      if (build_out_frame.can_data_length_code > 8) {
-        build_out_frame.can_data_length_code = 8;
+
+    case SETUP_CANBUS:
+      switch (this->step) {
+        case 0:
+        case 4:
+          this->build_int = in_byte;
+          break;
+        case 1:
+        case 5:
+          this->build_int |= static_cast<uint32_t>(in_byte) << 8;
+          break;
+        case 2:
+        case 6:
+          this->build_int |= static_cast<uint32_t>(in_byte) << 16;
+          break;
+        case 3:
+          this->build_int |= static_cast<uint32_t>(in_byte) << 24;
+          ESP_LOGD(TAG, "Ignoring runtime SETUP_CANBUS for bus 0 (0x%08" PRIX32 "); configured via ESPHome YAML",
+                   this->build_int);
+          break;
+        case 7:
+          this->build_int |= static_cast<uint32_t>(in_byte) << 24;
+          ESP_LOGD(TAG, "Ignoring runtime SETUP_CANBUS for bus 1 (0x%08" PRIX32 "); configured via ESPHome YAML",
+                   this->build_int);
+          this->state = IDLE;
+          this->step = 0;
+          return;
       }
+      this->step++;
       break;
-    default:
-      if (step < build_out_frame.can_data_length_code + 6) {
-        build_out_frame.data[step - 6] = in_byte;
-      } else {
-        state = IDLE;
-        // this would be the checksum byte. Compute and compare.
-        // temp8 = checksumCalc(buff, step);
-        build_out_frame.remote_transmission_request = 0;
-        if (out_bus < this->busses_.size()) {
-          ESP_LOGD(TAG, "Sending message to CAN %d", out_bus);
-          this->busses_[out_bus]->send_message(&build_out_frame);
-        } else {
-          ESP_LOGW(TAG, "Don't have CAN %d to send message", out_bus);
-        }
+
+    case SET_SINGLEWIRE_MODE:
+      this->state = IDLE;
+      this->step = 0;
+      break;
+
+    case SET_SYSTYPE:
+      ESP_LOGD(TAG, "SET_SYSTYPE (0x%02X) is not supported", in_byte);
+      this->state = IDLE;
+      this->step = 0;
+      break;
+
+    case ECHO_CAN_FRAME:
+      if (1 + this->step < static_cast<int>(sizeof(this->buff))) {
+        this->buff[1 + this->step] = in_byte;
       }
-      break;
-    }
-    step++;
-    break;
-  case TIME_SYNC:
-    ESP_LOGVV(TAG, "In state TIME_SYNC");
-    state = IDLE;
-    break;
-  case GET_DIG_INPUTS:
-    ESP_LOGVV(TAG, "In state GET_DIG_INPUTS");
-    // nothing to do
-    break;
-  case GET_ANALOG_INPUTS:
-    ESP_LOGVV(TAG, "In state GET_ANALOG_INPUTS");
-    // nothing to do
-    break;
-  case SET_DIG_OUTPUTS: // todo: validate the XOR byte
-    ESP_LOGVV(TAG, "In state SET_DIG_OUTPUTS");
-    buff[1] = in_byte;
-    // temp8 = checksumCalc(buff, 2);
-    for (uint8_t c = 0; c < 8; c++) {
-      setOutput(c, in_byte & (1 << c));
-    }
-    state = IDLE;
-    break;
-  case SETUP_CANBUS: // todo: validate checksum
-    ESP_LOGVV(TAG, "In state SETUP_CANBUS");
-    switch (step) {
-    case 0:
-      build_int = in_byte;
-      break;
-    case 1:
-      build_int |= in_byte << 8;
-      break;
-    case 2:
-      build_int |= in_byte << 16;
-      break;
-    case 3:
-      build_int |= in_byte << 24;
-      busSpeed = build_int & 0xFFFFF;
-      if (busSpeed > 1000000)
-        busSpeed = 1000000;
-
-      if (this->busses_.size() < 1)
-        break;
-
-      if (build_int > 0) {
-#ifdef USE_ESP32_CAN
-        if (build_int & 0x80000000ul) // signals that enabled and listen only
-                                      // status are also being passed
-        {
-          this->busses_[0]->set_enabled(build_int & 0x40000000ul);
-          this->busses_[0]->set_tx_mode(
-              build_int & 0x20000000ul
-                  ? esp32_can::TXMode::LISTEN_ONLY
-                  : esp32_can::TXMode::NO_ACK); // TODO: make sure NO_ACK is
-                                                // what wre like to have here
-        } else {
-          // if not using extended status mode then just default to enabling -
-          // this was old behavior
-          this->busses_[0]->set_enabled(true);
-        }
-#endif
-        // CAN0.set_baudrate(build_int);
-        //this->busses_[0]->set_bits_per_second(busSpeed);
-
-      } else { // disable first canbus
-#ifdef USE_ESP32_CAN
-        busses_[0]->set_enabled(false);
-#endif
+      switch (this->step) {
+        case 0:
+          this->build_out_frame.can_id = in_byte;
+          break;
+        case 1:
+          this->build_out_frame.can_id |= static_cast<uint32_t>(in_byte) << 8;
+          break;
+        case 2:
+          this->build_out_frame.can_id |= static_cast<uint32_t>(in_byte) << 16;
+          break;
+        case 3:
+          this->build_out_frame.can_id |= static_cast<uint32_t>(in_byte) << 24;
+          if (this->build_out_frame.can_id & 0x80000000UL) {
+            this->build_out_frame.can_id &= 0x7FFFFFFFUL;
+            this->build_out_frame.use_extended_id = true;
+          } else {
+            this->build_out_frame.use_extended_id = false;
+          }
+          break;
+        case 4:
+          this->out_bus = in_byte & 0x03;
+          break;
+        case 5:
+          this->build_out_frame.can_data_length_code =
+              std::min<uint8_t>(in_byte & 0x0F, canbus::CAN_MAX_DATA_LENGTH);
+          break;
+        default:
+          if (this->step < this->build_out_frame.can_data_length_code + 6) {
+            this->build_out_frame.data[this->step - 6] = in_byte;
+          } else {
+            this->state = IDLE;
+            this->step = 0;
+            this->build_out_frame.remote_transmission_request = false;
+            if (this->out_bus >= 0 && static_cast<size_t>(this->out_bus) < this->busses_.size()) {
+              this->displayFrame(this->build_out_frame, this->out_bus);
+            }
+            return;
+          }
+          break;
       }
-#ifdef USE_ESP32_CAN
-      if (busses_[0]->get_enabled())
-        busses_[0]->start();
-      else
-        busses_[0]->stop();
-#endif
+      this->step++;
+      break;
 
-      break;
-    case 4:
-      build_int = in_byte;
-      break;
-    case 5:
-      build_int |= in_byte << 8;
-      break;
-    case 6:
-      build_int |= in_byte << 16;
-      break;
-    case 7:
-      build_int |= in_byte << 24;
-      busSpeed = build_int & 0xFFFFF;
-      if (busSpeed > 1000000)
-        busSpeed = 1000000;
-
-      if (this->busses_.size() < 2)
-        break;
-
-      if (build_int > 0) {
-#ifdef USE_ESP32_CAN
-        if (build_int & 0x80000000ul) // signals that enabled and listen only
-                                      // status are also being passed
-        {
-          busses_[1]->set_enabled(build_int & 0x40000000ul);
-          this->busses_[1]->set_tx_mode(
-              build_int & 0x20000000ul
-                  ? esp32_can::TXMode::LISTEN_ONLY
-                  : esp32_can::TXMode::NO_ACK); // TODO: make sure NO_ACK is
-                                                // what wre like to have here
-        } else {
-          // if not using extended status mode then just default to enabling -
-          // this was old behavior
-          busses_[1]->set_enabled(false);
-        }
-#endif
-        // CAN1.set_baudrate(build_int);
-        //this->busses_[1]->set_bits_per_second(busSpeed);
+    case SETUP_EXT_BUSES:
+      if (this->step >= 11) {
+        this->state = IDLE;
+        this->step = 0;
+        return;
       }
-
-      state = IDLE;
-      // now, write out the new canbus settings to EEPROM
-      // EEPROM.writeBytes(0, &settings, sizeof(settings));
-      // EEPROM.commit();
-      // setPromiscuousMode();
+      this->step++;
       break;
-    }
-    step++;
-    break;
-  case GET_CANBUS_PARAMS:
-    ESP_LOGVV(TAG, "In state GET_CANBUS_PARAMS");
-    // nothing to do
-    break;
-  case GET_DEVICE_INFO:
-    ESP_LOGVV(TAG, "In state GET_DEVICE_INFO");
-    // nothing to do
-    break;
-  case SET_SINGLEWIRE_MODE:
-    ESP_LOGVV(TAG, "In state SET_SINGLEWIRE_MODE");
-    if (in_byte == 0x10) {
-    } else {
-    }
-    // EEPROM.writeBytes(0, &settings, sizeof(settings));
-    // EEPROM.commit();
-    state = IDLE;
-    break;
-  case SET_SYSTYPE:
-    ESP_LOGVV(TAG, "In state SET_SYSTYPE");
-    ESP_LOGW(TAG, "SET_SYSTYPE is not supported");
-    // settings.systemType = in_byte;
-    // // EEPROM.writeBytes(0, &settings, sizeof(settings));
-    // // EEPROM.commit();
-    // // loadSettings();
-    // state = IDLE;
-    break;
-  case ECHO_CAN_FRAME:
-    ESP_LOGVV(TAG, "In state ECHO_CAN_FRAME");
-    buff[1 + step] = in_byte;
-    switch (step) {
-    case 0:
-      build_out_frame.can_id = in_byte;
-      break;
-    case 1:
-      build_out_frame.can_id |= in_byte << 8;
-      break;
-    case 2:
-      build_out_frame.can_id |= in_byte << 16;
-      break;
-    case 3:
-      build_out_frame.can_id |= in_byte << 24;
-      if (build_out_frame.can_id & 1 << 31) {
-        build_out_frame.can_id &= 0x7FFFFFFF;
-        build_out_frame.use_extended_id = true;
-      } else
-        build_out_frame.use_extended_id = false;
-      break;
-    case 4:
-      out_bus = in_byte & 1;
-      break;
-    case 5:
-      build_out_frame.can_data_length_code = in_byte & 0xF;
-      if (build_out_frame.can_data_length_code > 8)
-        build_out_frame.can_data_length_code = 8;
-      break;
-    default:
-      if (step < build_out_frame.can_data_length_code + 6) {
-        build_out_frame.data[step - 6] = in_byte;
-      } else {
-        state = IDLE;
-        // this would be the checksum byte. Compute and compare.
-        // temp8 = checksumCalc(buff, step);
-        // if (temp8 == in_byte)
-        //{
-        toggleRXLED();
-        // if(isConnected) {
-        displayFrame(build_out_frame, 0);
-        //}
-        //}
-      }
-      break;
-    }
-    step++;
-    break;
-  case SETUP_EXT_BUSES: // setup enable/listenonly/speed for SWCAN, Enable/Speed
-                        // for LIN1, LIN2
-
-    ESP_LOGVV(TAG, "In state SETUP_EXT_BUSES");
-    switch (step) {
-    case 0:
-      build_int = in_byte;
-      break;
-    case 1:
-      build_int |= in_byte << 8;
-      break;
-    case 2:
-      build_int |= in_byte << 16;
-      break;
-    case 3:
-      build_int |= in_byte << 24;
-      break;
-    case 4:
-      build_int = in_byte;
-      break;
-    case 5:
-      build_int |= in_byte << 8;
-      break;
-    case 6:
-      build_int |= in_byte << 16;
-      break;
-    case 7:
-      build_int |= in_byte << 24;
-      break;
-    case 8:
-      build_int = in_byte;
-      break;
-    case 9:
-      build_int |= in_byte << 8;
-      break;
-    case 10:
-      build_int |= in_byte << 16;
-      break;
-    case 11:
-      build_int |= in_byte << 24;
-      state = IDLE;
-      // now, write out the new canbus settings to EEPROM
-      // EEPROM.writeBytes(0, &settings, sizeof(settings));
-      // EEPROM.commit();
-      // setPromiscuousMode();
-      break;
-    }
-    step++;
-    break;
   }
 }
 
-// Get the value of XOR'ing all the bytes together. This creates a reasonable
-// checksum that can be used to make sure nothing too stupid has happened on the
-// comm.
-uint8_t CanbusGVRET::checksumCalc(uint8_t *buffer, int length) {
+uint8_t CanbusGVRET::checksumCalc(const uint8_t *buffer, int length) {
   uint8_t value = 0;
   for (int c = 0; c < length; c++) {
     value ^= buffer[c];
@@ -767,30 +625,13 @@ uint8_t CanbusGVRET::checksumCalc(uint8_t *buffer, int length) {
 }
 
 void CanbusGVRET::setOutput(uint8_t which, bool active) {
-  // TODO: find out if we need it
-  // if ((which >= NUM_OUTPUT) || (out[which] == 255)) {
-  //   return;
-  // }
-
-  // (which <= 2) ? digitalWrite(out[which], active ? HIGH : LOW)
-  //              : digitalWrite(out[which], active ? LOW : HIGH);
+  (void) which;
+  (void) active;
 }
 
 void CanbusGVRET::displayFrame(const CAN_FRAME &frame, int whichBus) {
-#ifdef USE_LAWICE_MODE
-  if (settings.enableLawicel && lawicelMode) {
-    lawicel.sendFrameToBuffer(frame, whichBus);
-  } else
-#endif
-  {
-    sendFrameToBuffer(frame, whichBus);
-  }
+  this->sendFrameToBuffer(frame, whichBus, this->current_timestamp_us_());
 }
 
-} // namespace canbus_gvret
-} // namespace esphome
-
-
-
-
-
+}  // namespace canbus_gvret
+}  // namespace esphome

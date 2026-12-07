@@ -6,17 +6,18 @@ Typical use cases: reverse engineering automotive / OBD-II CAN networks, debuggi
 
 ## Features
 
-- **GVRET over TCP/IP (Wi-Fi)** – compatible with SavvyCAN's *Network Connection* (default TCP port `23`)
-- **UDP auto-discovery broadcast** (port `17222`) so SavvyCAN finds the device automatically on your LAN
-- **Multiple CAN buses** – attach one or more ESPHome `canbus` instances (e.g. `esp32_can` / TWAI, MCP2515)
+- **GVRET over TCP/IP (Wi-Fi)** – compatible with SavvyCAN's *Network Connection* (configurable TCP port, default `23`)
+- **UDP auto-discovery broadcast** (port `17222`, can be disabled) so SavvyCAN finds the device automatically on your LAN
+- **Multiple CAN buses** – attach one or more ESPHome `canbus` instances (e.g. `esp32_can` / TWAI, `mcp2515`)
 - **Bidirectional** – receive (sniff) *and* transmit CAN frames from SavvyCAN
+- **Automatic bus parameter reporting** – reports configured `bit_rate` from `canbus:` to SavvyCAN
 - **Time synchronisation** with an optional ESPHome `time` component for accurate frame timestamps
-- Runs alongside the normal ESPHome features (Home Assistant API, OTA updates, logging), so the same ESP32 can also expose CAN data as sensors
+- Runs alongside normal ESPHome features (Home Assistant API, OTA updates, logging), so the same ESP32 can also expose CAN data as sensors
 - Based on the original [GVRET firmware by Collin Kidder](https://github.com/collin80/GVRET)
 
 ## Hardware
 
-Any ESP32 with a CAN transceiver works. The example uses the **Olimex ESP32-EVB**, which has a complete CAN bus interface (transceiver + terminal block) on board, so no extra components are required. Other options: an ESP32 dev board plus an SN65HVD230 / TJA1050 transceiver, or an MCP2515 SPI module.
+Any ESP32 with a CAN transceiver works. Examples include the **Olimex ESP32-EVB** (built-in CAN transceiver), an ESP32 dev board plus an **SN65HVD230 / TJA1050 / TJA1055T/3** transceiver, or an **MCP2515** SPI module.
 
 ## Installation
 
@@ -38,7 +39,7 @@ esphome:
 esp32:
   board: esp32dev
   framework:
-    type: arduino
+    type: esp-idf # arduino is also supported
 
 external_components:
   - source: github://hencou/esphome_gvret
@@ -63,9 +64,11 @@ canbus:
     can_id: 100
     rx_pin: GPIO35
     tx_pin: GPIO5
-    bit_rate: 1000KBPS
+    bit_rate: 500KBPS
 
 canbus_gvret:
+  port: 23
+  udp_discovery: true
   can:
     - canbus_id: can1
 ```
@@ -74,10 +77,19 @@ See [`gvret_example.yaml`](gvret_example.yaml) for the complete file.
 
 ### Configuration variables
 
-| Option    | Required | Description                                                                 |
-|-----------|----------|-----------------------------------------------------------------------------|
-| `can`     | yes      | List of `canbus_id` entries; each attached CAN bus is exposed to SavvyCAN   |
-| `time_id` | no       | ID of an ESPHome `time` component used to timestamp frames                  |
+| Option          | Required | Default | Description                                                                       |
+|-----------------|----------|---------|-----------------------------------------------------------------------------------|
+| `can`           | yes      | —       | List of bus entries (`canbus_id`, plus optional per-bus `bus_speed`)              |
+| `time_id`       | no       | —       | ID of an ESPHome `time` component used to timestamp frames                        |
+| `port`          | no       | `23`    | TCP listening port for SavvyCAN Network Connections                               |
+| `udp_discovery` | no       | `true`  | Broadcast GVRET discovery beacons on UDP port `17222` when no client is connected |
+
+#### Per-bus options (`can:` items)
+
+| Option      | Required | Default | Description                                                                                     |
+|-------------|----------|---------|-------------------------------------------------------------------------------------------------|
+| `canbus_id` | yes      | —       | ID of the ESPHome `canbus` component                                                            |
+| `bus_speed` | no       | auto    | Override reported bus speed in bps (defaults to `bit_rate` from the referenced `canbus:` config) |
 
 ## Connecting SavvyCAN
 
