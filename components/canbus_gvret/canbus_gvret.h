@@ -62,6 +62,7 @@ enum GVRET_PROTOCOL : uint8_t {
 struct BusEntry {
   canbus::Canbus *bus;
   uint32_t speed_bps;
+  bool read_only;
 };
 
 class CanbusGVRET : public Component, public CommBuffer {
@@ -71,8 +72,8 @@ class CanbusGVRET : public Component, public CommBuffer {
   void dump_config() override;
   float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
 
-  void add_canbus(canbus::Canbus *canbus, uint32_t speed_bps = 500000) {
-    this->busses_.push_back({canbus, speed_bps});
+  void add_canbus(canbus::Canbus *canbus, uint32_t speed_bps = 500000, bool read_only = false) {
+    this->busses_.push_back({canbus, speed_bps, read_only});
   }
   void set_port(uint16_t port) { this->port_ = port; }
   void set_udp_discovery(bool enabled) { this->udp_discovery_ = enabled; }

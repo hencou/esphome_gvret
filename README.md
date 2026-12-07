@@ -9,8 +9,8 @@ Typical use cases: reverse engineering automotive / OBD-II CAN networks, debuggi
 - **GVRET over TCP/IP (Wi-Fi)** – compatible with SavvyCAN's *Network Connection* (configurable TCP port, default `23`)
 - **UDP auto-discovery broadcast** (port `17222`, can be disabled) so SavvyCAN finds the device automatically on your LAN
 - **Multiple CAN buses** – attach one or more ESPHome `canbus` instances (e.g. `esp32_can` / TWAI, `mcp2515`)
-- **Bidirectional** – receive (sniff) *and* transmit CAN frames from SavvyCAN
-- **Automatic bus parameter reporting** – reports configured `bit_rate` from `canbus:` to SavvyCAN
+- **Bidirectional or Read-Only mode** – sniff and transmit frames, or enforce `read_only: true` (also automatically enabled when `mode: LISTENONLY` is set on `canbus`) to drop any TX frames from SavvyCAN
+- **Automatic bus parameter reporting** – reports configured `bit_rate` and `LISTENONLY` status to SavvyCAN
 - **Time synchronisation** with an optional ESPHome `time` component for accurate frame timestamps
 - Runs alongside normal ESPHome features (Home Assistant API, OTA updates, logging), so the same ESP32 can also expose CAN data as sensors
 - Based on the original [GVRET firmware by Collin Kidder](https://github.com/collin80/GVRET)
@@ -68,6 +68,7 @@ canbus:
 
 canbus_gvret:
   port: 23
+  read_only: false
   udp_discovery: true
   can:
     - canbus_id: can1
@@ -77,19 +78,21 @@ See [`gvret_example.yaml`](gvret_example.yaml) for the complete file.
 
 ### Configuration variables
 
-| Option          | Required | Default | Description                                                                       |
-|-----------------|----------|---------|-----------------------------------------------------------------------------------|
-| `can`           | yes      | —       | List of bus entries (`canbus_id`, plus optional per-bus `bus_speed`)              |
-| `time_id`       | no       | —       | ID of an ESPHome `time` component used to timestamp frames                        |
-| `port`          | no       | `23`    | TCP listening port for SavvyCAN Network Connections                               |
-| `udp_discovery` | no       | `true`  | Broadcast GVRET discovery beacons on UDP port `17222` when no client is connected |
+| Option          | Required | Default | Description                                                                                 |
+|-----------------|----------|---------|---------------------------------------------------------------------------------------------|
+| `can`           | yes      | —       | List of bus entries (`canbus_id`, plus optional per-bus `bus_speed` and `read_only`)        |
+| `time_id`       | no       | —       | ID of an ESPHome `time` component used to timestamp frames                                  |
+| `port`          | no       | `23`    | TCP listening port for SavvyCAN Network Connections                                         |
+| `read_only`     | no       | `false` | Default read-only flag for attached buses; drops TX frames from SavvyCAN with a warning log |
+| `udp_discovery` | no       | `true`  | Broadcast GVRET discovery beacons on UDP port `17222` when no client is connected           |
 
 #### Per-bus options (`can:` items)
 
-| Option      | Required | Default | Description                                                                                     |
-|-------------|----------|---------|-------------------------------------------------------------------------------------------------|
-| `canbus_id` | yes      | —       | ID of the ESPHome `canbus` component                                                            |
-| `bus_speed` | no       | auto    | Override reported bus speed in bps (defaults to `bit_rate` from the referenced `canbus:` config) |
+| Option      | Required | Default | Description                                                                                          |
+|-------------|----------|---------|------------------------------------------------------------------------------------------------------|
+| `canbus_id` | yes      | —       | ID of the ESPHome `canbus` component                                                                 |
+| `bus_speed` | no       | auto    | Override reported bus speed in bps (defaults to `bit_rate` from the referenced `canbus:` config)     |
+| `read_only` | no       | inherit | Override top-level `read_only` for this bus; automatically `true` if `canbus` uses `mode: LISTENONLY` |
 
 ## Connecting SavvyCAN
 

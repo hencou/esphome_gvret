@@ -164,7 +164,8 @@ void CanbusGVRET::dump_config() {
   ESP_LOGCONFIG(TAG, "  UDP Auto-Discovery: %s", YESNO(this->udp_discovery_));
   for (size_t i = 0; i < this->busses_.size(); i++) {
     const auto &entry = this->busses_[i];
-    ESP_LOGCONFIG(TAG, "  Bus %zu: %" PRIu32 " bps", i, entry.speed_bps);
+    ESP_LOGCONFIG(TAG, "  Bus %zu: %" PRIu32 " bps (%s)", i, entry.speed_bps,
+                  entry.read_only ? "read-only" : "read/write");
   }
 }
 
@@ -369,7 +370,8 @@ void CanbusGVRET::processIncomingByte(uint8_t in_byte) {
             this->transmitBuffer.push_back(PROTO_GET_CANBUS_PARAMS);
             for (size_t i = 0; i < 2; i++) {
               if (i < this->busses_.size()) {
-                this->transmitBuffer.push_back(0x01);  // bit 0: enabled
+                uint8_t flags = 0x01 | (this->busses_[i].read_only ? 0x10 : 0x00);
+                this->transmitBuffer.push_back(flags);
                 this->transmitBuffer.push_back32(this->busses_[i].speed_bps);
               } else {
                 this->transmitBuffer.push_back(0x00);
@@ -488,6 +490,9 @@ void CanbusGVRET::processIncomingByte(uint8_t in_byte) {
             this->build_out_frame.remote_transmission_request = false;
             if (this->out_bus < 0 || static_cast<size_t>(this->out_bus) >= this->busses_.size()) {
               ESP_LOGW(TAG, "Ignoring TX frame for unconfigured CAN bus %d", this->out_bus);
+            } else if (this->busses_[this->out_bus].read_only) {
+              ESP_LOGW(TAG, "Blocked TX frame on read-only CAN bus %d (id=0x%" PRIX32 ")", this->out_bus,
+                       this->build_out_frame.can_id);
             } else {
               ESP_LOGD(TAG, "Sending CAN frame on bus %d (id=0x%" PRIX32 ", dlc=%u)", this->out_bus,
                        this->build_out_frame.can_id, this->build_out_frame.can_data_length_code);
