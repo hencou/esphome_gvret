@@ -84,15 +84,14 @@ void CanbusGVRET::setup() {
 
   int index = 0;
   for (auto &bus : this->busses_) {
-    bus->add_callback([this, index](uint32_t can_id, bool extended_id, bool rtr,
-                                    const std::vector<uint8_t> &data) {
+        bus->add_frame_callback([this, index](const canbus::CanFrame &msg) {
       CAN_FRAME frame;
-      frame.can_id = can_id;
-      frame.use_extended_id = extended_id;
-      frame.remote_transmission_request = rtr;
+      frame.can_id = msg.can_id;
+      frame.use_extended_id = msg.use_extended_id;
+      frame.remote_transmission_request = msg.remote_transmission_request;
       frame.can_data_length_code =
-          std::min<uint8_t>(data.size(), canbus::CAN_MAX_DATA_LENGTH);
-      std::copy_n(data.begin(), frame.can_data_length_code, frame.data);
+          std::min<uint8_t>(msg.payload_length(), canbus::CAN_MAX_DATA_LENGTH);
+      std::copy_n(msg.data, frame.can_data_length_code, frame.data);
       this->displayFrame(frame, index);
     });
     index++;
