@@ -36,5 +36,8 @@ canbus:
     bit_rate: 1000KBPS
 
 canbus_gvret:
+  port: 23
+  read_only: true
+  udp_discovery: true
   can:
-  - canbus_id: can1
+    - canbus_id: can1
