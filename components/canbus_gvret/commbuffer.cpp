@@ -31,6 +31,10 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "commbuffer.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
+
+#include <algorithm>
+#include <cinttypes>
+#include <cstring>
 #include <string>
 
 namespace esphome {
@@ -38,14 +42,11 @@ namespace canbus_gvret {
 
 static const char *const TAG = "canbus_gvret.commbuffer";
 
-// a bit faster version that blasts through the copy more efficiently.
-void CommBuffer::sendBytesToBuffer(uint8_t *bytes, size_t length) {
+void CommBuffer::sendBytesToBuffer(const uint8_t *bytes, size_t length) {
   transmitBuffer.insert(transmitBuffer.end(), bytes, bytes + length);
 }
 
-void CommBuffer::sendByteToBuffer(uint8_t byt) {
-  transmitBuffer.push_back(byt);
-}
+void CommBuffer::sendByteToBuffer(uint8_t byt) { transmitBuffer.push_back(byt); }
 
 void CommBuffer::sendString(const std::string &str) {
   transmitBuffer.insert(transmitBuffer.end(), str.begin(), str.end());
@@ -59,68 +60,64 @@ void CommBuffer::sendCharString(const char *str) {
 }
 
 void CommBuffer::sendFrameToBuffer(const CAN_FRAME &frame, int whichBus) {
+  this->sendFrameToBuffer(frame, whichBus, micros());
+}
+
+void CommBuffer::sendFrameToBuffer(const CAN_FRAME &frame, int whichBus, uint32_t timestamp_us) {
+  if (transmitBuffer.size() >= MAX_TX_FRAME_THRESHOLD) {
+    return;
+  }
+
+  const uint8_t dlc = std::min<uint8_t>(frame.can_data_length_code, canbus::CAN_MAX_DATA_LENGTH);
+
   if (this->useBinarySerialComm) {
-    uint32_t can_id = frame.can_id;
-    if (frame.use_extended_id)
-      can_id |= 1 << 31;
+    uint32_t can_id = frame.can_id | (frame.use_extended_id ? 0x80000000UL : 0UL);
     transmitBuffer.push_back(0xF1);
-    transmitBuffer.push_back(0); // 0 = canbus frame sending
-    uint32_t now = micros();
-    transmitBuffer.push_back32(now);
+    transmitBuffer.push_back(0x00);  // 0 = CAN frame received
+    transmitBuffer.push_back32(timestamp_us);
     transmitBuffer.push_back32(can_id);
-    transmitBuffer.push_back(frame.can_data_length_code +
-                             (uint8_t)(whichBus << 4));
-    transmitBuffer.insert(transmitBuffer.end(), frame.data,
-                          frame.data + frame.can_data_length_code);
-    // temp = checksumCalc(buff, 11 + frame.length);
-    transmitBuffer.push_back(0);
-    // Serial.write(buff, 12 + frame.length);
+    transmitBuffer.push_back(static_cast<uint8_t>(dlc | ((whichBus & 0x0F) << 4)));
+    if (dlc > 0) {
+      transmitBuffer.insert(transmitBuffer.end(), frame.data, frame.data + dlc);
+    }
+    transmitBuffer.push_back(0x00);
   } else {
-    transmitBuffer.printf("%d - %x", micros(), frame.can_id);
-    if (frame.use_extended_id)
-      transmitBuffer.printf(" X ");
-    else
-      transmitBuffer.printf(" S ");
-    transmitBuffer.printf("%i %i", whichBus, frame.can_data_length_code);
-    for (int c = 0; c < frame.can_data_length_code; c++) {
-      transmitBuffer.printf(" %x", frame.data[c]);
+    transmitBuffer.printf("%" PRIu32 " - %" PRIx32, timestamp_us, frame.can_id);
+    transmitBuffer.printf(frame.use_extended_id ? " X " : " S ");
+    transmitBuffer.printf("%d %u", whichBus, dlc);
+    for (uint8_t c = 0; c < dlc; c++) {
+      transmitBuffer.printf(" %02x", frame.data[c]);
     }
     transmitBuffer.printf("\r\n");
   }
 }
-#ifdef USE_GVRET_CANFD
 
+#ifdef USE_GVRET_CANFD
 void CommBuffer::sendFrameToBuffer(const CAN_FRAME_FD &frame, int whichBus) {
-  if (settings.useBinarySerialComm) {
-    uint32_t id = frame.id;
-    if (frame.extended)
-      id |= 1 << 31;
+  if (this->useBinarySerialComm) {
+    uint32_t id = frame.id | (frame.extended ? 0x80000000UL : 0UL);
     transmitBuffer.push_back(0xF1);
-    transmitBuffer.push_back(PROTO_BUILD_FD_FRAME);
+    transmitBuffer.push_back(20);
     uint32_t now = micros();
     transmitBuffer.push_back32(now);
     transmitBuffer.push_back32(id);
     transmitBuffer.push_back(frame.length);
-    transmitBuffer.push_back((uint8_t)(whichBus));
+    transmitBuffer.push_back(static_cast<uint8_t>(whichBus));
     for (int c = 0; c < frame.length; c++) {
       transmitBuffer.push_back(frame.data.uint8[c]);
     }
-    // temp = checksumCalc(buff, 11 + frame.length);
-    transmitBuffer.push_back(0);
-    // Serial.write(buff, 12 + frame.length);
+    transmitBuffer.push_back(0x00);
   } else {
-    transmitBuffer.printf("%d - %x", micros(), frame.id);
-    if (frame.extended)
-      transmitBuffer.printf(" X ");
-    else
-      transmitBuffer.printf(" S ");
-    transmitBuffer.printf("%i %i", whichBus, frame.length);
+    transmitBuffer.printf("%" PRIu32 " - %" PRIx32, micros(), frame.id);
+    transmitBuffer.printf(frame.extended ? " X " : " S ");
+    transmitBuffer.printf("%d %d", whichBus, frame.length);
     for (int c = 0; c < frame.length; c++) {
-      transmitBuffer.printf(" %x", frame.data.uint8[c]);
+      transmitBuffer.printf(" %02x", frame.data.uint8[c]);
     }
     transmitBuffer.printf("\r\n");
   }
 }
 #endif
-} // namespace canbus_gvret
-} // namespace esphome
+
+}  // namespace canbus_gvret
+}  // namespace esphome
