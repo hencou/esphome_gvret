@@ -11,6 +11,7 @@ AUTO_LOAD = ["socket"]
 
 CONF_CAN = "can"
 CONF_BUS_SPEED = "bus_speed"
+CONF_READ_ONLY = "read_only"
 CONF_UDP_DISCOVERY = "udp_discovery"
 
 ns = cg.esphome_ns.namespace("canbus_gvret")
@@ -20,6 +21,7 @@ CAN_BUS_SCHEMA = cv.Schema(
     {
         cv.GenerateID(CONF_CANBUS_ID): cv.use_id(CanbusComponent),
         cv.Optional(CONF_BUS_SPEED): cv.positive_int,
+        cv.Optional(CONF_READ_ONLY): cv.boolean,
     }
 )
 
@@ -28,6 +30,7 @@ CONFIG_SCHEMA = cv.Schema(
         cv.GenerateID(): cv.declare_id(CanbusGVRET),
         cv.Optional(CONF_TIME_ID): cv.use_id(time_.RealTimeClock),
         cv.Optional(CONF_PORT, default=23): cv.port,
+        cv.Optional(CONF_READ_ONLY, default=False): cv.boolean,
         cv.Optional(CONF_UDP_DISCOVERY, default=True): cv.boolean,
         cv.Required(CONF_CAN): cv.ensure_list(CAN_BUS_SCHEMA),
     }
@@ -84,4 +87,9 @@ async def to_code(config):
         else:
             bus_speed = _parse_bit_rate(target.get(CONF_BIT_RATE) if target else None)
 
-        cg.add(var.add_canbus(bus_var, bus_speed))
+        bus_listen_only = bool(
+            target and str(target.get("mode", "")).upper() in ("LISTENONLY", "LISTEN_ONLY")
+        )
+        bus_read_only = canbus_config.get(CONF_READ_ONLY, config[CONF_READ_ONLY]) or bus_listen_only
+
+        cg.add(var.add_canbus(bus_var, bus_speed, bus_read_only))
